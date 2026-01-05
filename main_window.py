@@ -16,10 +16,107 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import QFont, QColor, QPalette, QLinearGradient, QPainter
 import qtawesome as qta
 
+# Импорт для Windows Taskbar Progress (доступен только на Windows)
+try:
+    import ctypes
+    from ctypes import POINTER, c_uint64
+    from comtypes import GUID, IUnknown, COMMETHOD
+    from comtypes.client import GetModule
+    TASKBAR_AVAILABLE = True
+except ImportError:
+    TASKBAR_AVAILABLE = False
+
 from project_manager import ProjectManager, Project
 from sync_engine import SyncEngine, SyncProgress
 from project_editor import ProjectEditorDialog, ProjectManagerDialog
 from styles import MAIN_STYLE, COLORS
+
+
+class WindowsTaskbarProgress:
+    """Обертка для управления прогресс-баром на панели задач Windows."""
+    
+    def __init__(self):
+        self.hwnd = None
+        self._visible = False
+        self._initialized = False
+        
+        if TASKBAR_AVAILABLE and sys.platform == 'win32':
+            try:
+                # Определяем интерфейс ITaskbarList3
+                class ITaskbarList3(IUnknown):
+                    _iid_ = GUID('{EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF}')
+                    _methods_ = [
+                        COMMETHOD([], ctypes.HRESULT, 'HrInit'),
+                        COMMETHOD([], ctypes.HRESULT, 'AddTab', 
+                                  (['in'], ctypes.c_void_p, 'hwnd')),
+                        COMMETHOD([], ctypes.HRESULT, 'DeleteTab',
+                                  (['in'], ctypes.c_void_p, 'hwnd')),
+                        COMMETHOD([], ctypes.HRESULT, 'ActivateTab',
+                                  (['in'], ctypes.c_void_p, 'hwnd')),
+                        COMMETHOD([], ctypes.HRESULT, 'SetActiveAlt',
+                                  (['in'], ctypes.c_void_p, 'hwnd')),
+                        COMMETHOD([], ctypes.HRESULT, 'MarkFullscreenWindow',
+                                  (['in'], ctypes.c_void_p, 'hwnd'),
+                                  (['in'], ctypes.c_int, 'fFullscreen')),
+                        COMMETHOD([], ctypes.HRESULT, 'SetProgressValue',
+                                  (['in'], ctypes.c_void_p, 'hwnd'),
+                                  (['in'], c_uint64, 'ullCompleted'),
+                                  (['in'], c_uint64, 'ullTotal')),
+                        COMMETHOD([], ctypes.HRESULT, 'SetProgressState',
+                                  (['in'], ctypes.c_void_p, 'hwnd'),
+                                  (['in'], ctypes.c_int, 'tbpFlags')),
+                    ]
+                
+                # Создаем экземпляр
+                from comtypes.client import CreateObject
+                self.taskbar = CreateObject('{56FDF344-FD6D-11d0-958A-006097C9A090}', interface=ITaskbarList3)
+                self.taskbar.HrInit()
+                self._initialized = True
+            except Exception as e:
+                print(f"Failed to initialize taskbar progress: {e}")
+                self._initialized = False
+        else:
+            self._initialized = False
+    
+    def set_window(self, hwnd):
+        """Установить handle окна."""
+        self.hwnd = hwnd
+    
+    def set_visible(self, visible: bool):
+        """Показать/скрыть прогресс-бар."""
+        self._visible = visible
+        if self._initialized and self.hwnd:
+            try:
+                if visible:
+                    self.taskbar.SetProgressState(self.hwnd, 0x2)  # TBPF_NORMAL
+                else:
+                    self.taskbar.SetProgressState(self.hwnd, 0x0)  # TBPF_NOPROGRESS
+            except:
+                pass
+    
+    def set_value(self, value: int):
+        """Установить значение прогресса (0-100)."""
+        if self._initialized and self.hwnd and self._visible:
+            try:
+                self.taskbar.SetProgressValue(self.hwnd, value, 100)
+            except:
+                pass
+    
+    def resume(self):
+        """Возобновить прогресс (зеленый)."""
+        if self._initialized and self.hwnd:
+            try:
+                self.taskbar.SetProgressState(self.hwnd, 0x2)  # TBPF_NORMAL
+            except:
+                pass
+    
+    def stop(self):
+        """Остановить прогресс (красный)."""
+        if self._initialized and self.hwnd:
+            try:
+                self.taskbar.SetProgressState(self.hwnd, 0x4)  # TBPF_ERROR
+            except:
+                pass
 
 
 class AnimatedButton(QPushButton):
@@ -164,6 +261,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.project_manager = ProjectManager()
         self.current_worker: SyncWorker = None
+        self.taskbar_progress = WindowsTaskbarProgress()
         self.setup_ui()
         self.load_projects()
         self.start_intro_animation()
@@ -406,6 +504,14 @@ class MainWindow(QMainWindow):
         
         main_layout.addLayout(footer)
     
+    def showEvent(self, event):
+        """Событие показа окна - инициализация прогресс-бара панели задач."""
+        super().showEvent(event)
+        # Получаем window handle и устанавливаем его для прогресс-бара
+        if sys.platform == 'win32' and self.windowHandle():
+            hwnd = int(self.windowHandle().winId())
+            self.taskbar_progress.set_window(hwnd)
+    
     def start_intro_animation(self):
         """Animation on startup."""
         # Initial opacity
@@ -533,6 +639,11 @@ class MainWindow(QMainWindow):
         # Change status indicator
         self.status_indicator.setPixmap(qta.icon('fa5s.circle', color=COLORS['accent_warning']).pixmap(QSize(10, 10)))
         
+        # Показать прогресс-бар на панели задач
+        self.taskbar_progress.set_visible(True)
+        self.taskbar_progress.set_value(0)
+        self.taskbar_progress.resume()
+        
         # Start synchronization
         self.current_worker = SyncWorker(project)
         self.current_worker.progress_updated.connect(self.on_progress_updated)
@@ -550,6 +661,10 @@ class MainWindow(QMainWindow):
         self.progress_bar.setMaximum(max(progress.total_files, 1))
         self.progress_bar.setValue(progress.processed_files)
         self.status_label.setText(progress.status)
+        
+        # Обновить прогресс-бар на панели задач
+        percent = progress.progress_percent
+        self.taskbar_progress.set_value(percent)
     
     def on_sync_finished(self, success: bool):
         """Синхронизация завершена."""
@@ -563,6 +678,11 @@ class MainWindow(QMainWindow):
             self.status_label.setStyleSheet(f"color: {COLORS['accent_success']}; font-weight: bold;")
             self.status_indicator.setPixmap(qta.icon('fa5s.circle', color=COLORS['accent_success']).pixmap(QSize(10, 10)))
             
+            # Прогресс-бар панели задач - успех
+            self.taskbar_progress.set_value(100)
+            # Скрыть прогресс-бар через 2 секунды
+            QTimer.singleShot(2000, lambda: self.taskbar_progress.set_visible(False))
+            
             # Success animation
             self.flash_success()
         else:
@@ -570,6 +690,11 @@ class MainWindow(QMainWindow):
             self.status_label.setText("❌ Deployment failed")
             self.status_label.setStyleSheet(f"color: {COLORS['accent_danger']}; font-weight: bold;")
             self.status_indicator.setPixmap(qta.icon('fa5s.circle', color=COLORS['accent_danger']).pixmap(QSize(10, 10)))
+            
+            # Прогресс-бар панели задач - ошибка
+            self.taskbar_progress.stop()
+            # Скрыть прогресс-бар через 2 секунды
+            QTimer.singleShot(2000, lambda: self.taskbar_progress.set_visible(False))
             
             # Show errors
             if self.current_worker and self.current_worker.engine:

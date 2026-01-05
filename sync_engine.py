@@ -7,6 +7,8 @@ import hashlib
 import stat
 from pathlib import Path
 from typing import Callable, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 import paramiko
 import pathspec
 
@@ -42,6 +44,8 @@ class SyncEngine:
         self.ssh_client: Optional[paramiko.SSHClient] = None
         self.sftp_client: Optional[paramiko.SFTPClient] = None
         self._cancelled = False
+        self._progress_lock = threading.Lock()
+        self._max_workers = min(8, (os.cpu_count() or 1) * 2)  # Оптимальное количество потоков
     
     def cancel(self):
         """Cancel synchronization."""
@@ -60,6 +64,13 @@ class SyncEngine:
                 hash_md5.update(chunk)
         return hash_md5.hexdigest()
     
+    def _calculate_file_hash_safe(self, filepath: str) -> tuple[str, Optional[str]]:
+        """Calculate MD5 hash of file (thread-safe version)."""
+        try:
+            return filepath, self._calculate_file_hash(filepath)
+        except Exception as e:
+            return filepath, None
+    
     def _get_remote_file_hash(self, remote_path: str) -> Optional[str]:
         """Get MD5 hash of remote file."""
         try:
@@ -71,6 +82,30 @@ class SyncEngine:
         except:
             pass
         return None
+    
+    def _get_remote_file_hash_safe(self, remote_path: str, ssh_client: paramiko.SSHClient) -> tuple[str, Optional[str]]:
+        """Get MD5 hash of remote file (thread-safe version with own SSH client)."""
+        try:
+            stdin, stdout, stderr = ssh_client.exec_command(f'md5sum "{remote_path}" 2>/dev/null')
+            result = stdout.read().decode().strip()
+            if result:
+                return remote_path, result.split()[0]
+        except:
+            pass
+        return remote_path, None
+    
+    def _create_ssh_client(self) -> paramiko.SSHClient:
+        """Create a new SSH client for thread."""
+        ssh = paramiko.SSHClient()
+        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        ssh.connect(
+            hostname=self.project.server.host,
+            port=self.project.server.port,
+            username=self.project.server.username,
+            password=self.project.server.password,
+            timeout=30
+        )
+        return ssh
     
     def _should_exclude(self, rel_path: str, spec: pathspec.PathSpec) -> bool:
         """Check if file should be excluded."""
@@ -170,48 +205,153 @@ class SyncEngine:
             self._update_progress()
             
             files = self._collect_files(self.project.local_folder, spec)
-            self.progress.total_files = len(files)
+            # Progress units: local hash + remote hash + (upload or skip) per file
+            with self._progress_lock:
+                self.progress.total_files = len(files) * 3
+                self.progress.processed_files = 0
+                self.progress.skipped_files = 0
+                self.progress.uploaded_files = 0
+                self.progress.current_file = ""
             self._update_progress()
             
-            # Synchronize each file
+            # Calculate local hashes in parallel
+            self.progress.status = "Calculating local file hashes..."
+            self._update_progress()
+            
+            local_hashes = {}
+            completed_count = 0
+            with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
+                futures = {
+                    executor.submit(self._calculate_file_hash_safe, local_path): (local_path, rel_path)
+                    for local_path, rel_path in files
+                }
+                
+                for future in as_completed(futures):
+                    if self._cancelled:
+                        executor.shutdown(wait=False, cancel_futures=True)
+                        self.progress.status = "Cancelled"
+                        self._update_progress()
+                        return False
+                    
+                    local_path, rel_path = futures[future]
+                    filepath, file_hash = future.result()
+                    if file_hash:
+                        local_hashes[filepath] = file_hash
+                    
+                    # Update progress incrementally
+                    completed_count += 1
+                    with self._progress_lock:
+                        self.progress.current_file = rel_path
+                        self.progress.processed_files += 1
+                        self.progress.status = f"Calculating hashes: {completed_count}/{len(files)}"
+                    self._update_progress()
+            
+            # Get remote hashes in parallel
+            self.progress.status = "Checking remote files..."
+            self._update_progress()
+            
+            remote_hashes = {}
+            path_mapping = {}  # remote_path -> (local_path, rel_path)
+            
             for local_path, rel_path in files:
+                remote_path = os.path.join(
+                    self.project.remote_folder,
+                    rel_path
+                ).replace('\\', '/')
+                path_mapping[remote_path] = (local_path, rel_path)
+            
+            # Create SSH clients pool for parallel remote hash checks
+            ssh_clients = []
+            try:
+                # Create multiple SSH connections for parallel work
+                num_connections = min(4, self._max_workers)  # Limit connections to server
+                for _ in range(num_connections):
+                    ssh_clients.append(self._create_ssh_client())
+                
+                completed_count = 0
+                with ThreadPoolExecutor(max_workers=num_connections) as executor:
+                    client_cycle = iter(lambda: ssh_clients, None)
+                    futures = {}
+                    
+                    for i, remote_path in enumerate(path_mapping.keys()):
+                        ssh_client = ssh_clients[i % num_connections]
+                        future = executor.submit(self._get_remote_file_hash_safe, remote_path, ssh_client)
+                        futures[future] = remote_path
+                    
+                    for future in as_completed(futures):
+                        if self._cancelled:
+                            executor.shutdown(wait=False, cancel_futures=True)
+                            self.progress.status = "Cancelled"
+                            self._update_progress()
+                            return False
+                        
+                        remote_path, file_hash = future.result()
+                        if file_hash:
+                            remote_hashes[remote_path] = file_hash
+                        
+                        # Update progress incrementally
+                        completed_count += 1
+                        rel_path = path_mapping[futures[future]][1]
+                        with self._progress_lock:
+                            self.progress.current_file = rel_path
+                            self.progress.processed_files += 1
+                            self.progress.status = f"Checking remote files: {completed_count}/{len(files)}"
+                        self._update_progress()
+            finally:
+                # Close additional SSH connections
+                for ssh in ssh_clients:
+                    try:
+                        ssh.close()
+                    except:
+                        pass
+            
+            # Determine which files to upload
+            files_to_upload = []
+            for local_path, rel_path in files:
+                remote_path = os.path.join(
+                    self.project.remote_folder,
+                    rel_path
+                ).replace('\\', '/')
+                
+                local_hash = local_hashes.get(local_path)
+                remote_hash = remote_hashes.get(remote_path)
+                
+                if local_hash != remote_hash:
+                    files_to_upload.append((local_path, rel_path, remote_path))
+                else:
+                    with self._progress_lock:
+                        self.progress.skipped_files += 1
+                        self.progress.processed_files += 1
+                        self.progress.current_file = rel_path
+                        self.progress.status = f"Up-to-date: {rel_path}"
+                    self._update_progress()
+            
+            # Upload files
+            for idx, (local_path, rel_path, remote_path) in enumerate(files_to_upload, 1):
                 if self._cancelled:
                     self.progress.status = "Cancelled"
                     self._update_progress()
                     return False
                 
-                self.progress.current_file = rel_path
-                self.progress.status = f"Checking: {rel_path}"
+                with self._progress_lock:
+                    self.progress.current_file = rel_path
+                    self.progress.status = f"Uploading: {rel_path} ({idx}/{len(files_to_upload)})"
                 self._update_progress()
                 
-                # Form remote path
-                remote_path = os.path.join(
-                    self.project.remote_folder, 
-                    rel_path
-                ).replace('\\', '/')
+                # Create directory if needed
+                remote_dir = os.path.dirname(remote_path)
+                self._ensure_remote_dir(remote_dir)
                 
-                # Check hash
-                local_hash = self._calculate_file_hash(local_path)
-                remote_hash = self._get_remote_file_hash(remote_path)
-                
-                if local_hash == remote_hash:
-                    self.progress.skipped_files += 1
-                else:
-                    # Create directory if needed
-                    remote_dir = os.path.dirname(remote_path)
-                    self._ensure_remote_dir(remote_dir)
-                    
-                    # Upload file
-                    self.progress.status = f"Uploading: {rel_path}"
-                    self._update_progress()
-                    
-                    try:
-                        self.sftp_client.put(local_path, remote_path)
+                try:
+                    self.sftp_client.put(local_path, remote_path)
+                    with self._progress_lock:
                         self.progress.uploaded_files += 1
-                    except Exception as e:
-                        self.progress.errors.append(f"Upload error {rel_path}: {str(e)}")
+                        self.progress.processed_files += 1
+                except Exception as e:
+                    self.progress.errors.append(f"Upload error {rel_path}: {str(e)}")
+                    with self._progress_lock:
+                        self.progress.processed_files += 1
                 
-                self.progress.processed_files += 1
                 self._update_progress()
             
             # Execute command after synchronization
