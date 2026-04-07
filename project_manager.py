@@ -19,7 +19,9 @@ class ServerConfig:
     host: str = ""
     port: int = 22
     username: str = ""
+    auth_method: str = "password"
     password: str = ""
+    private_key_path: str = ""
 
 
 @dataclass
@@ -39,7 +41,12 @@ class Project:
         """Convert project to dictionary for saving."""
         # Encrypt password if manager is unlocked
         password = self.server.password
-        if encrypt_password and password and password_manager.is_unlocked():
+        if (
+            self.server.auth_method == 'password'
+            and encrypt_password
+            and password
+            and password_manager.is_unlocked()
+        ):
             if not password_manager.is_encrypted(password):
                 password = password_manager.encrypt(password)
         
@@ -54,7 +61,9 @@ class Project:
                 'host': self.server.host,
                 'port': self.server.port,
                 'username': self.server.username,
+                'auth_method': self.server.auth_method,
                 'password': password,
+                'private_key_path': self.server.private_key_path,
             },
             'group': self.group,
             'order': self.order,
@@ -64,10 +73,20 @@ class Project:
     def from_dict(cls, data: dict, decrypt_password: bool = True) -> 'Project':
         """Create project from dictionary."""
         server_data = data.get('server', {})
+        auth_method = server_data.get('auth_method')
+        if not auth_method:
+            auth_method = 'private_key' if server_data.get('private_key_path') else 'password'
+        if auth_method not in ('password', 'private_key'):
+            auth_method = 'password'
         
         # Decrypt password if it's encrypted
         password = server_data.get('password', '')
-        if decrypt_password and password and password_manager.is_unlocked():
+        if (
+            auth_method == 'password'
+            and decrypt_password
+            and password
+            and password_manager.is_unlocked()
+        ):
             if password_manager.is_encrypted(password):
                 try:
                     password = password_manager.decrypt(password)
@@ -78,7 +97,9 @@ class Project:
             host=server_data.get('host', ''),
             port=server_data.get('port', 22),
             username=server_data.get('username', ''),
+            auth_method=auth_method,
             password=password,
+            private_key_path=server_data.get('private_key_path', ''),
         )
         return cls(
             id=data.get('id', str(uuid.uuid4())[:8]),

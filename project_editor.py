@@ -239,16 +239,60 @@ class ProjectEditorDialog(QDialog):
         )
         self.username_edit = user_group.findChild(QLineEdit)
         server_layout.addWidget(user_group)
+
+        # Authentication method
+        auth_frame = QFrame()
+        auth_frame.setStyleSheet(f"""
+            QFrame {{
+                background-color: {COLORS['bg_medium']};
+                border: 1px solid {COLORS['border']};
+                border-radius: 12px;
+                padding: 4px;
+            }}
+        """)
+        auth_inner = QVBoxLayout(auth_frame)
+        auth_inner.setContentsMargins(16, 12, 16, 12)
+        auth_inner.setSpacing(8)
+
+        auth_header = QHBoxLayout()
+        auth_icon = QLabel()
+        auth_icon.setPixmap(qta.icon('fa5s.user-shield', color=COLORS['accent_warning']).pixmap(QSize(16, 16)))
+        auth_header.addWidget(auth_icon)
+        auth_label = QLabel("Authentication")
+        auth_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 12px; font-weight: 500;")
+        auth_header.addWidget(auth_label)
+        auth_header.addStretch()
+        auth_inner.addLayout(auth_header)
+
+        self.auth_method_combo = QComboBox()
+        self.auth_method_combo.setMinimumHeight(40)
+        self.auth_method_combo.addItem("Password", "password")
+        self.auth_method_combo.addItem("Private Key", "private_key")
+        self.auth_method_combo.currentIndexChanged.connect(self.update_auth_fields_visibility)
+        auth_inner.addWidget(self.auth_method_combo)
+
+        server_layout.addWidget(auth_frame)
         
         # Password
-        pass_group = self.create_input_group(
+        self.pass_group = self.create_input_group(
             "Password",
             "fa5s.key",
             "••••••••",
             is_password=True
         )
-        self.password_edit = pass_group.findChild(QLineEdit)
-        server_layout.addWidget(pass_group)
+        self.password_edit = self.pass_group.findChild(QLineEdit)
+        server_layout.addWidget(self.pass_group)
+
+        # Private key path
+        self.private_key_group = self.create_input_group(
+            "Private Key Path",
+            "fa5s.file-signature",
+            "C:\\Users\\user\\.ssh\\id_rsa",
+            has_browse=True,
+            browse_file=True
+        )
+        self.private_key_edit = self.private_key_group.findChild(QLineEdit)
+        server_layout.addWidget(self.private_key_group)
         
         # Encryption info
         security_frame = QFrame()
@@ -358,8 +402,9 @@ class ProjectEditorDialog(QDialog):
         
         layout.addLayout(buttons)
     
-    def create_input_group(self, label: str, icon: str, placeholder: str, 
-                          has_browse: bool = False, is_password: bool = False) -> QFrame:
+    def create_input_group(self, label: str, icon: str, placeholder: str,
+                          has_browse: bool = False, is_password: bool = False,
+                          browse_file: bool = False) -> QFrame:
         """Создать группу ввода с иконкой и лейблом."""
         frame = QFrame()
         frame.setStyleSheet(f"""
@@ -428,7 +473,10 @@ class ProjectEditorDialog(QDialog):
                     background-color: {COLORS['border']};
                 }}
             """)
-            browse_btn.clicked.connect(lambda: self.browse_folder(line_edit))
+            if browse_file:
+                browse_btn.clicked.connect(lambda: self.browse_file(line_edit))
+            else:
+                browse_btn.clicked.connect(lambda: self.browse_folder(line_edit))
             input_layout.addWidget(browse_btn)
         
         inner_layout.addLayout(input_layout)
@@ -440,6 +488,25 @@ class ProjectEditorDialog(QDialog):
         folder = QFileDialog.getExistingDirectory(self, "Select Folder", line_edit.text())
         if folder:
             line_edit.setText(folder)
+
+    def browse_file(self, line_edit: QLineEdit):
+        """Выбор файла."""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Private Key",
+            line_edit.text(),
+            "Private Key Files (*.pem *.ppk *.key *id_rsa *id_ed25519);;All Files (*)"
+        )
+        if file_path:
+            line_edit.setText(file_path)
+
+    def update_auth_fields_visibility(self, _index: int = -1):
+        """Показать только поля для выбранного метода аутентификации."""
+        auth_method = self.auth_method_combo.currentData()
+        is_password_mode = auth_method == "password"
+
+        self.pass_group.setVisible(is_password_mode)
+        self.private_key_group.setVisible(not is_password_mode)
     
     def start_animation(self):
         """Анимация появления."""
@@ -463,6 +530,11 @@ class ProjectEditorDialog(QDialog):
         self.port_spin.setValue(self.project.server.port)
         self.username_edit.setText(self.project.server.username)
         self.password_edit.setText(self.project.server.password)
+        self.private_key_edit.setText(self.project.server.private_key_path)
+
+        auth_method = self.project.server.auth_method if self.project.server.auth_method in ("password", "private_key") else "password"
+        self.auth_method_combo.setCurrentIndex(0 if auth_method == "password" else 1)
+        self.update_auth_fields_visibility()
         
         self.exclude_edit.setPlainText('\n'.join(self.project.exclude_patterns))
     
@@ -480,6 +552,11 @@ class ProjectEditorDialog(QDialog):
         if not self.host_edit.text().strip():
             QMessageBox.warning(self, "Error", "Please specify server host")
             return
+
+        auth_method = self.auth_method_combo.currentData()
+        if auth_method == "private_key" and not self.private_key_edit.text().strip():
+            QMessageBox.warning(self, "Error", "Please specify private key path")
+            return
         
         # Update project
         self.project.name = self.name_edit.text().strip()
@@ -492,7 +569,9 @@ class ProjectEditorDialog(QDialog):
             host=self.host_edit.text().strip(),
             port=self.port_spin.value(),
             username=self.username_edit.text().strip(),
-            password=self.password_edit.text(),
+            auth_method=auth_method,
+            password=self.password_edit.text() if auth_method == "password" else "",
+            private_key_path=self.private_key_edit.text().strip() if auth_method == "private_key" else "",
         )
         
         # Parse exclusions

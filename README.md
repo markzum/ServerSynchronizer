@@ -13,6 +13,7 @@ Perfect for CI/CD and fast web application deployment.
 - 📂 **Project Grouping** — organize projects into folders/groups
 - 💾 **YAML Configuration** — each project saved in separate `.yaml` file
 - 🔐 **Password Encryption** — all server passwords encrypted with AES-256
+- 🔑 **SSH Key Authentication** — connect via private key file instead of password
 
 ## Installation
 
@@ -42,7 +43,7 @@ On first launch, you'll be prompted to create a master password. This password e
    - Project name
    - Local folder (where to copy from)
    - Remote folder (where to copy to)
-   - Server credentials (host, port, login, password)
+    - Server credentials (host, port, login, password or private key path)
    - Post-sync command (optional)
    - Exclusions (optional)
 
@@ -69,7 +70,9 @@ server:
   host: example.com
   port: 22
   username: root
-  password: enc:Z0FBQUFBQm5...  # Encrypted password
+  auth_method: private_key  # password | private_key
+  password: ''
+  private_key_path: C:\\Users\\user\\.ssh\\id_ed25519
 group: Websites
 order: 0
 ```

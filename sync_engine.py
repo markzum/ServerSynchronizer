@@ -98,14 +98,34 @@ class SyncEngine:
         """Create a new SSH client for thread."""
         ssh = paramiko.SSHClient()
         ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        ssh.connect(
-            hostname=self.project.server.host,
-            port=self.project.server.port,
-            username=self.project.server.username,
-            password=self.project.server.password,
-            timeout=30
-        )
+        ssh.connect(**self._build_connect_kwargs())
         return ssh
+
+    def _build_connect_kwargs(self) -> dict:
+        """Build connection kwargs for Paramiko based on auth method."""
+        kwargs = {
+            'hostname': self.project.server.host,
+            'port': self.project.server.port,
+            'username': self.project.server.username,
+            'timeout': 30,
+        }
+
+        if self.project.server.auth_method == 'private_key':
+            key_path = os.path.expandvars(os.path.expanduser(self.project.server.private_key_path or ''))
+            if not key_path:
+                raise ValueError('Private key path is not specified')
+            if not os.path.isfile(key_path):
+                raise FileNotFoundError(f'Private key file not found: {key_path}')
+
+            kwargs.update({
+                'key_filename': key_path,
+                'look_for_keys': False,
+                'allow_agent': False,
+            })
+        else:
+            kwargs['password'] = self.project.server.password
+
+        return kwargs
     
     def _should_exclude(self, rel_path: str, spec: pathspec.PathSpec) -> bool:
         """Check if file should be excluded."""
@@ -166,13 +186,7 @@ class SyncEngine:
             self.ssh_client = paramiko.SSHClient()
             self.ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             
-            self.ssh_client.connect(
-                hostname=self.project.server.host,
-                port=self.project.server.port,
-                username=self.project.server.username,
-                password=self.project.server.password,
-                timeout=30
-            )
+            self.ssh_client.connect(**self._build_connect_kwargs())
             
             self.sftp_client = self.ssh_client.open_sftp()
             return True
